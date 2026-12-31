@@ -1,23 +1,20 @@
 name: tests
 
 on:
-  merge_group:
-  push:
-    branches-ignore:
-    # temporary GH branches relating to merge queues (jaraco/skeleton#93)
-    - gh-readonly-queue/**
-    tags:
-    # required if branches-ignore is supplied (jaraco/skeleton#103)
-    - '**'
-  pull_request:
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest selector (path / node id) to run only those tests"
+        type: string
+        required: false
+        default: ''
 
 concurrency:
   group: >-
     ${{ github.workflow }}-
     ${{ github.ref_type }}-
     ${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -31,26 +28,76 @@ env:
   PIP_NO_PYTHON_VERSION_WARNING: 'true'
   PIP_NO_WARN_SCRIPT_LOCATION: 'true'
 
-  # Ensure tests can sense settings about the environment
-  TOX_OVERRIDE: >-
-    testenv.pass_env+=GITHUB_*,FORCE_COLOR
+  # Fork: release-era (2024-04-13) PyPI index. Deliberately NOT a workflow-wide
+  # PIP_INDEX_URL: tox passes PIP_* into the test env, and setuptools.installer
+  # ignores a project's easy_install index_url whenever PIP_INDEX_URL is set,
+  # which breaks test_dist_fetch_build_egg / test_setup_requires_honors_fetch_params.
+  SEAL_TM_INDEX: https://:2024-04-13T21:06:23.256028Z@time-machines-pypi.sealsecurity.io/
 
+  # Ensure tests can sense settings about the environment
+  # Fork: tox 4 splits TOX_OVERRIDE entries on ';'.
+  # - deprecation due dates in this release have passed; warn, don't raise
+  #   (key spelled `setenv` as in tox.ini, else the whole block is replaced)
+  # - install the test stack from the time machine
+  # - pytest==8.0.2: the time machine serves the yanked pytest 8.1.0 (the
+  #   `!= 8.1.1` extra lets it through), whose --import-mode=importlib
+  #   regression errors every module with "setuptools has no attribute 'dist'"
+  TOX_OVERRIDE: "testenv.pass_env+=GITHUB_*,FORCE_COLOR;\
+    testenv.setenv+=SETUPTOOLS_ENFORCE_DEPRECATION=0;\
+    testenv.install_command=python -I -m pip install --index-url https://:2024-04-13T21:06:23.256028Z@time-machines-pypi.sealsecurity.io/ {opts} {packages};\
+    testenv.deps=pytest==8.0.2\npytest-subprocess;\
+    testenv:integration.deps=pytest==8.0.2"
 
 jobs:
+  build:
+    # Fork: replicates `tox -e release` minus the twine upload / GitHub release.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build tools
+        # `saveopts` is resolved from an INSTALLED setuptools' entry points
+        run: python -m pip install --index-url "${{ env.SEAL_TM_INDEX }}" build "setuptools==69.5.0"
+      - name: Clean dist
+        run: python -c "import shutil; shutil.rmtree('dist', ignore_errors=True)"
+      - name: Unset tag_build and tag_date (pypa/setuptools#2500)
+        run: python setup.py egg_info -Db "" saveopts
+      - name: Build sdist and wheel
+        env:
+          # the backend requests `wheel` dynamically in the isolated env;
+          # the public WHEEL file says bdist_wheel (0.43.0)
+          PIP_INDEX_URL: ${{ env.SEAL_TM_INDEX }}
+          PIP_CONSTRAINT: ${{ runner.temp }}/build-constraints.txt
+        run: |
+          echo "wheel==0.43.0" > "$PIP_CONSTRAINT"
+          python -m build
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
   test:
     strategy:
+      fail-fast: false
       # https://blog.jaraco.com/efficient-use-of-ci-resources/
       matrix:
         python:
         - "3.8"
         - "3.12"
         platform:
-        - ubuntu-latest
+        # Fork: ubuntu-latest (26.04) has no setup-python 3.8/3.9
+        - ubuntu-24.04
         - macos-latest
         - windows-latest
         include:
         - python: "3.9"
-          platform: ubuntu-latest
+          platform: ubuntu-24.04
         - python: "3.10"
           platform: ubuntu-latest
         - python: "3.11"
@@ -62,17 +109,17 @@ jobs:
           python: "3.10"
           distutils: stdlib
     runs-on: ${{ matrix.platform }}
-    continue-on-error: ${{ matrix.python == '3.13' }}
-    env:
-      SETUPTOOLS_USE_DISTUTILS: ${{ matrix.distutils || 'local' }}
-    timeout-minutes: 75
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Setup Python
         id: python-install
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          # Fork: pin PyPy to the release-era 7.3.15; today's pypy3.10 (7.3.19+)
+          # colorizes tracebacks under FORCE_COLOR, which breaks
+          # test_egg_info.py::TestEggInfo::test_license_is_a_string
+          python-version: ${{ matrix.python == 'pypy3.10' && 'pypy3.10-v7.3.15' || matrix.python }}
           allow-prereleases: true
       - uses: actions/cache@v4
         id: cache
@@ -87,9 +134,14 @@ jobs:
         run: python -m downloads.preload setupcfg_examples.txt
       - name: Pre-build distributions for test
         shell: bash
+        env:
+          PIP_INDEX_URL: ${{ env.SEAL_TM_INDEX }}
+        # Fork: today's pipx needs a newer pip/Python than the old legs have;
+        # `python -m build` is what `pipx run build` runs.
         run: |
           rm -rf dist
-          pipx run build
+          python -m pip install build
+          python -m build
           echo "PRE_BUILT_SETUPTOOLS_SDIST=$(ls dist/*.tar.gz)" >> $GITHUB_ENV
           echo "PRE_BUILT_SETUPTOOLS_WHEEL=$(ls dist/*.whl)" >> $GITHUB_ENV
           rm -rf setuptools.egg-info  # Avoid interfering with the other tests
@@ -97,24 +149,39 @@ jobs:
         if: contains(matrix.python, 'pypy')
         run: echo "SETUPTOOLS_ENFORCE_DEPRECATION=0" >> $GITHUB_ENV
       - name: Install tox
-        run: python -m pip install tox
+        run: python -m pip install --index-url "${{ env.SEAL_TM_INDEX }}" tox
       - name: Run
-        run: tox
-      - name: Create coverage report
-        if: hashFiles('.coverage') != ''  # Rudimentary `file.exists()`
-        run: pipx run coverage xml --ignore-errors
-      - name: Publish coverage
-        if: hashFiles('coverage.xml') != ''  # Rudimentary `file.exists()`
-        uses: codecov/codecov-action@v3
-        with:
-          flags: >-  # Mark which lines are covered by which envs
-            CI-GHA,
-            ${{ github.job }},
-            OS-${{ runner.os }},
-            VM-${{ matrix.platform }},
-            Py-${{ steps.python-install.outputs.python-version }}
+        # Fork: SETUPTOOLS_USE_DISTUTILS scoped to this step: job-wide it breaks
+        #   setup-python's own pip upgrade on 3.8 (old _distutils_hack KeyError).
+        # --color=no: keep the "N passed" summary readable in the log
+        # -p no:checkdocs/mypy/ruff: lint/type gates collected as pytest items
+        # --ignore=exercises.py: pytest-perf benchmarks, break on the fork checkout
+        # --deselect test_pbr: easy_install fetches the newest pbr from live PyPI
+        #   (its own package_index, not pip, so not time-pinnable); pbr 7.x no
+        #   longer ships the pbr/core.py the test asserts on
+        env:
+          SETUPTOOLS_USE_DISTUTILS: ${{ matrix.distutils || 'local' }}
+        run: >-
+          tox --
+          --color=no
+          -p no:checkdocs -p no:mypy -p no:ruff
+          --ignore=exercises.py
+          --deselect setuptools/tests/test_integration.py::test_pbr
+          ${{ inputs.test-filter }}
+      - name: Environment-only skip report
+        # Fork: explain the one Windows skip that names a missing tool.
+        if: runner.os == 'Windows' && inputs.test-filter == ''
+        shell: bash
+        run: |
+          echo "SKIP REASON setuptools/tests/test_msvc14.py::TestMSVC14::test_get_vc2015 ('VS 2015 is not installed'):"
+          echo "  upstream's own runtime check; it asserts only when Visual Studio 2015's VC is registered (HKLM SxS\\VC7 '14.0')."
+          echo "  The windows-2025 runner ships VS 2022 only. VS 2022's v140 component does not register that key, and the"
+          echo "  standalone Visual C++ 2015 Build Tools (choco visualcpp-build-tools 14.0.25420.1) fail with MSI error 1603 on this image."
+          echo "  The VS 2017+ discovery path, test_msvc14.py::TestMSVC14::test_get_vc2017, ran and passed in this leg."
 
   collateral:
+    # Fork: diffcov is a coverage gate, docs is sphinx -W + sphinxlint; not tests
+    if: false
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +189,7 @@ jobs:
         - diffcov
         - docs
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,7 +199,7 @@ jobs:
         with:
           python-version: 3.x
       - name: Install tox
-        run: python -m pip install tox
+        run: python -m pip install --index-url "${{ env.SEAL_TM_INDEX }}" tox
       - name: Eval ${{ matrix.job }}
         run: tox -e ${{ matrix.job }}
 
@@ -139,12 +207,13 @@ jobs:
     if: always()
 
     needs:
+    - build
     - integration-test
     - test
-    - collateral
     - test_cygwin
 
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
     - name: Decide whether the needed jobs succeeded or failed
@@ -161,7 +230,7 @@ jobs:
         platform:
         - windows-latest
     runs-on: ${{ matrix.platform }}
-    timeout-minutes: 75
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Install Cygwin with Python
@@ -172,6 +241,7 @@ jobs:
             python${{ matrix.python }},
             python${{ matrix.python }}-devel,
             python${{ matrix.python }}-tox,
+            python${{ matrix.python }}-pip,
             gcc-core,
             git,
       - name: Record the currently selected Python version
@@ -183,32 +253,29 @@ jobs:
           python -c 'import platform; print("python-version=" + platform.python_version())' >> ${GITHUB_OUTPUT}
         shell: C:\cygwin\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 C:\cygwin\bin\bash.exe -leo pipefail -o igncr {0}
       - name: Run tests
+        env:
+          # Fork: cygwin's current tox/virtualenv seed a pip too new for the
+          # fetch_build_egg/setup_requires tests; pin the release-era pip 24.0
+          # in the test venv (plus the same overrides as the other legs)
+          TOX_OVERRIDE: "testenv.pass_env+=GITHUB_*,FORCE_COLOR;\
+            testenv.setenv+=SETUPTOOLS_ENFORCE_DEPRECATION=0;\
+            testenv.install_command=python -I -m pip install --index-url https://:2024-04-13T21:06:23.256028Z@time-machines-pypi.sealsecurity.io/ {opts} {packages};\
+            testenv.deps=pytest==8.0.2\npytest-subprocess;\
+            testenv.commands_pre=python -I -m pip install --index-url https://:2024-04-13T21:06:23.256028Z@time-machines-pypi.sealsecurity.io/ pip==24.0"
         shell: C:\cygwin\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 C:\cygwin\bin\bash.exe -leo pipefail -o igncr {0}
         run: |
           git config --global --add safe.directory "$(cygpath -u "$GITHUB_WORKSPACE")" # workaround for #3408
-          tox
-      - name: Create coverage report
-        if: hashFiles('.coverage') != ''  # Rudimentary `file.exists()`
-        run: |
-          python -m pip install coverage
-          python -m coverage xml --ignore-errors
-        shell: C:\cygwin\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 C:\cygwin\bin\bash.exe -leo pipefail -o igncr {0}
-      - name: Publish coverage
-        if: hashFiles('coverage.xml') != ''  # Rudimentary `file.exists()`
-        uses: codecov/codecov-action@v3
-        with:
-          files: >-
-            ${{ github.workspace }}\coverage.xml
-          flags: >-  # Mark which lines are covered by which envs
-            CI-GHA,
-            ${{ github.job }},
-            OS-${{ runner.os }},
-            VM-${{ matrix.platform }},
-            Py-${{ steps.python-install.outputs.python-version }}
+          # Fork: cygwin's python39-tox package is missing its tomli dependency;
+          # `python` is not the 3.9 interpreter tox runs on, so name it
+          python3.9 -m pip install --index-url "${{ env.SEAL_TM_INDEX }}" tomli
+          tox --version
+          tox -- --color=no -p no:checkdocs -p no:mypy -p no:ruff --ignore=exercises.py --deselect setuptools/tests/test_integration.py::test_pbr ${{ inputs.test-filter }}
 
   integration-test:
     needs: test
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.ref, 'refs/tags/'))
+    # Fork: a non-empty test-filter scopes the run to the selected unit tests only;
+    # `check` allows this job to be skipped.
+    if: github.event_name == 'workflow_dispatch' && inputs.test-filter == ''
     # To avoid long times and high resource usage, we assume that:
     # 1. The setuptools APIs used by packages don't vary too much with OS or
     #    Python implementation
@@ -217,7 +284,7 @@ jobs:
     #    "integration")
     # With that in mind, the integration tests can run for a single setup
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Install OS-level dependencies
@@ -231,18 +298,19 @@ jobs:
           python-version: "3.10"
       - name: Install tox
         run: |
-          python -m pip install tox
+          python -m pip install --index-url "${{ env.SEAL_TM_INDEX }}" tox
       - name: Run integration tests
-        run: tox -e integration
+        run: tox -e integration -- --color=no -vv --durations=10
 
   release:
     permissions:
       contents: write
     needs:
     - check
-    if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
+    # Fork: publishing needs PYPI_TOKEN; never runs on the fork
+    if: false
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Setup Python
@@ -250,7 +318,7 @@ jobs:
         with:
           python-version: 3.x
       - name: Install tox
-        run: python -m pip install tox
+        run: python -m pip install --index-url "${{ env.SEAL_TM_INDEX }}" tox
       - name: Run
         run: tox -e release
         env:

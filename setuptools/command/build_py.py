@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 from ..extern.more_itertools import unique_everseen
+from .. import unicode_utils
 from ..warnings import SetuptoolsDeprecationWarning
 
 
@@ -279,10 +280,20 @@ class build_py(orig.build_py):
             package,
             src_dir,
         )
-        match_groups = (fnmatch.filter(files, pattern) for pattern in patterns)
-        # flatten the groups of matches into an iterable of matches
-        matches = itertools.chain.from_iterable(match_groups)
-        bad = set(matches)
+        # Match in a single Unicode normalization form. The file names come
+        # from disk (NFD on macOS APFS/HFS+) while the patterns come from the
+        # configuration (typically NFC), so the two can denote the same file
+        # yet differ byte-for-byte, letting the exclusion silently fail
+        # (GHSA-h35f-9h28-mq5c).
+        normalized = [unicode_utils.normalize(pattern) for pattern in patterns]
+        bad = {
+            fn
+            for fn in files
+            if any(
+                fnmatch.fnmatch(unicode_utils.normalize(fn), pattern)
+                for pattern in normalized
+            )
+        }
         keepers = (fn for fn in files if fn not in bad)
         # ditch dupes
         return list(unique_everseen(keepers))
